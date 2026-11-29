@@ -298,6 +298,7 @@ def replicate_target_c(local_path, filename, base_endpoint, fallback_endpoint, u
     file_size = os.path.getsize(local_path)
     
     init_data = {
+        "user": user_hash,
         "user_hash": user_hash,
         "name": filename,
         "size": str(file_size)
@@ -306,13 +307,18 @@ def replicate_target_c(local_path, filename, base_endpoint, fallback_endpoint, u
     if r.status_code == 200:
         init_json = r.json()
         urls = init_json.get("urls", [])
-        part_size = int(init_json.get("partSize", 0))
-        upload_id = init_json.get("upload_id")
+        part_size = int(init_json.get("partSize") or init_json.get("part_size") or 0)
+        upload_id = init_json.get("uploadId") or init_json.get("upload_id")
         key = init_json.get("key")
         
-        if urls and part_size > 0:
+        if urls and part_size > 0 and upload_id and key:
             log(f"[*] Uploading {len(urls)} parts to Target C...")
-            etags = []
+            comp_data = {
+                "key": key,
+                "uploadId": upload_id,
+                "name": filename,
+                "user": user_hash,
+            }
             with open(local_path, "rb") as f:
                 for idx, part_url in enumerate(urls):
                     chunk = f.read(part_size)
@@ -321,23 +327,21 @@ def replicate_target_c(local_path, filename, base_endpoint, fallback_endpoint, u
                     if put_resp.status_code not in (200, 201):
                         raise Exception(f"Target C Part {part_num} upload failed with HTTP {put_resp.status_code}")
                     etag = put_resp.headers.get("ETag", "").strip('"')
-                    etags.append(f"{part_num}:{etag}")
+                    comp_data[f"parts[{idx}][PartNumber]"] = str(part_num)
+                    comp_data[f"parts[{idx}][ETag]"] = etag
             
-            complete_data = {
-                "user_hash": user_hash,
-                "upload_id": upload_id,
-                "key": key,
-                "parts": ",".join(etags)
-            }
-            
-            comp_resp = requests.post(f"{base_endpoint.rstrip('/')}/complete-upload", data=complete_data, timeout=35)
+            comp_resp = requests.post(f"{base_endpoint.rstrip('/')}/complete-upload", data=comp_data, timeout=35)
             if comp_resp.status_code == 200:
                 comp_json = comp_resp.json()
                 vf_url = comp_json.get("url")
-                if not vf_url and comp_json.get("file_id"):
-                    vf_url = f"https://vikingfile.com/f/{comp_json['file_id']}"
+                vf_hash = comp_json.get("hash") or comp_json.get("file_id") or ""
+                if not vf_url and vf_hash:
+                    vf_url = f"https://vikingfile.com/f/{vf_hash}"
                 if vf_url:
                     log(f"[✓] Target C Replication Complete: {vf_url}")
+                    return vf_hash, vf_url
+                else:
+                    log(f"[!] Target C complete-upload returned error: {comp_resp.text}")
                     return comp_json.get("file_id", ""), vf_url
 
     log("[*] Multipart failed or unavail. Trying Single-Part Target C...")
