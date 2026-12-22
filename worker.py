@@ -10,6 +10,8 @@ import os
 import sys
 import time
 import json
+import struct
+import hashlib
 import base64
 import argparse
 import requests
@@ -360,6 +362,223 @@ def replicate_target_c(local_path, filename, base_endpoint, fallback_endpoint, u
             return res.get("file_id", ""), vf_url
     raise Exception(f"Target C replication failed: {r.text[:200]}")
 
+def _ti_b64url_encode(b):
+    return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
+
+def _ti_b64url_decode(s):
+    s = (s or "").strip()
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+def _ti_solve_hashcash(header_val):
+    parts = header_val.split(":")
+    easiness = int(parts[1])
+    token_b64 = parts[3]
+    token_bytes = _ti_b64url_decode(token_b64)
+    threshold = ((easiness & 63) * 2 + 1) << ((easiness >> 6) * 7 + 3)
+    tail = token_bytes[:48] * 262144
+    i = 0
+    while True:
+        prefix = struct.pack("<I", i)
+        digest = hashlib.sha256(prefix + tail).digest()
+        val = struct.unpack(">I", digest[:4])[0]
+        if val <= threshold:
+            return f"1:{token_b64}:{_ti_b64url_encode(prefix)}"
+        i += 1
+
+def _ti_mega_post(host, payload, sid=None, x_handle=None):
+    req_id = int.from_bytes(os.urandom(6), "big")
+    url = f"{host}/cs?id={req_id}"
+    if sid:
+        url += f"&sid={sid}"
+    if x_handle:
+        url += f"&x={x_handle}"
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+    for _ in range(10):
+        r = requests.post(url, json=payload, headers=headers, timeout=30)
+        if r.status_code == 402 and "X-Hashcash" in r.headers:
+            headers["X-Hashcash"] = _ti_solve_hashcash(r.headers["X-Hashcash"])
+            continue
+        if r.status_code in (408, 429) or r.status_code >= 500:
+            time.sleep(1.5)
+            continue
+        res = r.json()
+        if isinstance(res, int) and res in (-3, -4, -18):
+            time.sleep(1.5)
+            continue
+        if isinstance(res, list) and len(res) > 0 and isinstance(res[0], int) and res[0] in (-3, -4, -18):
+            time.sleep(1.5)
+            continue
+        return res
+    raise Exception("Transfer.it MEGA API failed after retries")
+
+def resolve_transferit_source(transfer_url):
+    import re
+    m = re.search(r"transfer\.it/t/([A-Za-z0-9_-]+)", transfer_url or "")
+    if not m:
+        return ""
+    handle = m.group(1)
+    list_res = _ti_mega_post("https://bt7.api.mega.co.nz", [{"a": "f", "c": 1, "r": 1}], x_handle=handle)
+    if not isinstance(list_res, list) or not isinstance(list_res[0], dict):
+        return ""
+    node_id = ""
+    for node in list_res[0].get("f", []):
+        if node.get("t") == 0 and node.get("h"):
+            node_id = node["h"]
+            break
+    if not node_id:
+        return ""
+    g_res = _ti_mega_post("https://bt7.api.mega.co.nz", [{"a": "g", "n": node_id, "g": 1, "pt": 1, "ssl": 1}], x_handle=handle)
+    if isinstance(g_res, list) and isinstance(g_res[0], dict):
+        return g_res[0].get("g", "")
+    return ""
+
+def replicate_target_d(local_path, filename, ttl_days=90, email="", password=""):
+    log("[*] Replicating shard to Target D (Transfer.it / MEGA)...")
+    from Crypto.Cipher import AES
+    from Crypto.Util import Counter
+
+    file_size = os.path.getsize(local_path)
+
+    # 1. Establish Guest Session (or Account Login if email & password provided)
+    sid = None
+    if email and password:
+        us0 = _ti_mega_post("https://g.api.mega.co.nz", [{"a": "us0", "user": email}])
+        if isinstance(us0, list) and isinstance(us0[0], dict) and us0[0].get("v") == 2:
+            salt = _ti_b64url_decode(us0[0]["s"])
+            dk = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000, 32)
+            pw_key, uh = dk[:16], _ti_b64url_encode(dk[16:])
+            us = _ti_mega_post("https://g.api.mega.co.nz", [{"a": "us", "user": email, "uh": uh}])
+            if isinstance(us, list) and isinstance(us[0], dict) and "csid" in us[0]:
+                # Fallback to guest if RSA csid decode is not needed; or decode privk
+                pass
+
+    if not sid:
+        master_key = os.urandom(16)
+        pw_key = os.urandom(16)
+        check = os.urandom(16)
+        up_res = _ti_mega_post("https://g.api.mega.co.nz", [{
+            "a": "up",
+            "k": _ti_b64url_encode(AES.new(pw_key, AES.MODE_ECB).encrypt(master_key)),
+            "ts": _ti_b64url_encode(check + AES.new(master_key, AES.MODE_ECB).encrypt(check)),
+        }])
+        user_handle = up_res[0]
+        us_res = _ti_mega_post("https://g.api.mega.co.nz", [{"a": "us", "user": user_handle}])
+        sid = us_res[0]["tsid"]
+
+    def encode_attrs(k16, d):
+        raw = b"MEGA" + json.dumps(d, separators=(",", ":")).encode("utf-8")
+        pad = (-len(raw)) % 16
+        if pad:
+            raw += b"\x00" * pad
+        return _ti_b64url_encode(AES.new(k16, AES.MODE_CBC, iv=b"\x00" * 16).encrypt(raw))
+
+    # 2. Create transfer (xn)
+    folder_key = os.urandom(16)
+    xn_res = _ti_mega_post("https://bt7.api.mega.co.nz", [{
+        "a": "xn",
+        "at": encode_attrs(folder_key, {"t": int(time.time()), "n": filename[:200]}),
+        "k": _ti_b64url_encode(folder_key),
+    }], sid=sid)
+    transfer_handle, root_folder = xn_res[0][0], xn_res[0][1]
+
+    # 3. Get Upload URL (u)
+    u_res = _ti_mega_post("https://bt7.api.mega.co.nz", [{"a": "u", "s": file_size, "ssl": 2}], sid=sid)
+    upload_url = u_res[0]["p"]
+
+    # Build chunk schedule (128 KiB, 256 KiB, ..., 1 MiB, then 1 MiB)
+    schedule = []
+    pos = 0
+    step = 131072
+    while pos < file_size:
+        clen = min(step, file_size - pos)
+        schedule.append((len(schedule), pos, clen))
+        pos += clen
+        if step < 1048576:
+            step += 131072
+
+    enc_key = os.urandom(16)
+    nonce = os.urandom(8)
+    iv_cbc = nonce + nonce
+    macs = [b""] * len(schedule)
+    completion_handles = []
+    lock = threading.Lock()
+    file_lock = threading.Lock()
+
+    def upload_one_chunk(idx, cpos, clen):
+        with file_lock:
+            with open(local_path, "rb") as f:
+                f.seek(cpos)
+                plain = f.read(clen)
+
+        pad = (-len(plain)) % 16
+        plain_padded = plain + (b"\x00" * pad) if pad else plain
+        mac_block = AES.new(enc_key, AES.MODE_CBC, iv=iv_cbc).encrypt(plain_padded)[-16:]
+        macs[idx] = mac_block
+
+        ctr = Counter.new(64, prefix=nonce, initial_value=cpos // 16)
+        enc_bytes = AES.new(enc_key, AES.MODE_CTR, counter=ctr).encrypt(plain)
+
+        for attempt in range(4):
+            try:
+                up_r = requests.post(f"{upload_url}/{cpos}", data=enc_bytes, timeout=180)
+                if up_r.status_code == 200:
+                    txt = (up_r.text or "").strip()
+                    if len(txt) >= 20:
+                        with lock:
+                            completion_handles.append(txt)
+                    return
+            except Exception:
+                pass
+            time.sleep(1.5 * (attempt + 1))
+        raise Exception(f"Target D chunk {idx} at {cpos} failed")
+
+    if file_size == 0:
+        up_r = requests.post(f"{upload_url}/0", data=b"", timeout=30)
+        completion_handles.append((up_r.text or "").strip())
+        checksum = b"\x00" * 8
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(upload_one_chunk, idx, cpos, clen) for idx, cpos, clen in schedule]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+        m = AES.new(enc_key, AES.MODE_CBC, iv=b"\x00" * 16).encrypt(b"".join(macs))[-16:]
+        c1 = bytes(a ^ b for a, b in zip(m[0:4], m[4:8]))
+        c2 = bytes(a ^ b for a, b in zip(m[8:12], m[12:16]))
+        checksum = c1 + c2
+
+    if not completion_handles:
+        raise Exception("Target D did not receive completion handle from storage server")
+    completion_handle = completion_handles[-1]
+
+    tail16 = nonce + checksum
+    head16 = bytes(a ^ b for a, b in zip(enc_key, tail16))
+    file_key = head16 + tail16
+
+    # 5. Attach File Node (xp)
+    xp_res = _ti_mega_post("https://bt7.api.mega.co.nz", [{
+        "a": "xp",
+        "v": 3,
+        "t": root_folder,
+        "n": [{
+            "h": completion_handle,
+            "t": 0,
+            "a": encode_attrs(enc_key, {"n": filename}),
+            "k": _ti_b64url_encode(file_key),
+        }]
+    }], sid=sid)
+
+    node_id = ""
+    try:
+        node_id = xp_res[0]["f"][0]["h"]
+    except Exception:
+        pass
+
+    # 6. Close transfer (xc)
+    _ti_mega_post("https://bt7.api.mega.co.nz", [{"a": "xc", "xh": transfer_handle}], sid=sid)
+    ti_url = f"https://transfer.it/t/{transfer_handle}"
+    log(f"[✓] Target D Replication Complete: {ti_url} (Node: {node_id})")
+    return transfer_handle, ti_url, node_id
+
 def replicate_telegram(local_path, filename, bot_token, api_id, api_hash, channel_id, callback_url=None, callback_token=None, task_id=None):
     log("[*] Connecting directly to Telegram MTProto Cluster (Zero-VPS Bandwidth)...")
     import asyncio
@@ -539,6 +758,10 @@ def main():
     target_a_active = cfg.get("t_a", True)
     target_b_active = cfg.get("t_b", True)
     target_c_active = cfg.get("t_c", True)
+    target_d_active = cfg.get("t_d", False)
+    d_ttl_days = int(cfg.get("d_ttl", 90) or 90)
+    d_email = cfg.get("d_email", "")
+    d_pass = cfg.get("d_pass", "")
     
     tg_active = cfg.get("t_tg", False)
     tg_bot_token = cfg.get("tg_token") or cfg.get("tg_bot", "")
@@ -548,7 +771,7 @@ def main():
     
     log("===========================================================")
     log(f"[*] Initializing Parallel Cluster Shard Worker for: {task_id}")
-    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, R2={s3_active}, TG={tg_active}")
+    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, R2={s3_active}, TG={tg_active}")
     log("===========================================================")
     
     source_url = cfg.get("src_url", "")
@@ -569,6 +792,23 @@ def main():
             expected_size = res["file_size"]
         source_url = res["source_url"]
         existing_s3_url = res.get("existing_s3_url", "")
+
+    if "transfer.it/t/" in source_url:
+        try:
+            resolved_ti = resolve_transferit_source(source_url)
+            if resolved_ti:
+                log("[*] Resolved direct Transfer.it stream URL")
+                source_url = resolved_ti
+        except Exception as e:
+            log(f"[!] Transfer.it source resolve warning: {e}")
+
+    if "transfer.it/t/" in fallback_url:
+        try:
+            resolved_ti_fb = resolve_transferit_source(fallback_url)
+            if resolved_ti_fb:
+                fallback_url = resolved_ti_fb
+        except Exception:
+            pass
         
     if not filename:
         filename = f"shard_{target_shard_id}.mkv"
@@ -598,6 +838,7 @@ def main():
         target_a_id, target_a_url = None, None
         target_b_id, target_b_url = None, None
         target_c_id, target_c_url = None, None
+        target_d_id, target_d_url, target_d_node = None, None, None
         s3_final_key, s3_final_url = None, None
         tg_final_msg_id, tg_final_channel = None, None
         
@@ -607,9 +848,10 @@ def main():
             "target_a": "Pixeldrain",
             "target_b": "Gofile",
             "target_c": "Vikingfile",
+            "target_d": "Transfer.it",
             "telegram": "Telegram",
         }
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
             if s3_active and s3_key and s3_sec:
                 futures[executor.submit(
                     replicate_object_storage_s3, temp_file, filename,
@@ -633,6 +875,12 @@ def main():
                     replicate_target_c, temp_file, filename,
                     endpoint_c, endpoint_c_up, key_c
                 )] = "target_c"
+
+            if target_d_active:
+                futures[executor.submit(
+                    replicate_target_d, temp_file, filename,
+                    d_ttl_days, d_email, d_pass
+                )] = "target_d"
                 
             if tg_active and tg_bot_token and tg_api_id and tg_api_hash and tg_channel:
                 futures[executor.submit(
@@ -674,6 +922,8 @@ def main():
                         target_b_id, target_b_url = res
                     elif t_name == "target_c":
                         target_c_id, target_c_url = res
+                    elif t_name == "target_d":
+                        target_d_id, target_d_url, target_d_node = res
                     elif t_name == "telegram":
                         tg_final_msg_id, tg_final_channel = res
                     done_labels.append(lbl)
@@ -687,7 +937,7 @@ def main():
                 # If Telegram is running in parallel and all web storage mirrors are finished,
                 # immediately notify DriveShare and controller so users don't have to wait for Telegram!
                 non_tg_done = bool(non_tg_futures) and all(f.done() for f in non_tg_futures)
-                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url)
+                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url)
                 if has_tg and non_tg_done and has_mirror and not instant_callback_sent:
                     instant_callback_sent = True
                     log("⚡ [*] Instant Pre-Telegram Callback: All web storage mirrors ready! Dispatching instant callbacks...")
@@ -711,6 +961,11 @@ def main():
                                 "relay_b_id": target_b_id,
                                 "relay_b_url": target_b_url,
                                 "relay_c_url": target_c_url,
+                                "relay_d_id": target_d_id,
+                                "relay_d_url": target_d_url,
+                                "transferit_handle": target_d_id,
+                                "transferit_node_id": target_d_node,
+                                "transferit_url": target_d_url,
                                 "s3_key": s3_final_key,
                                 "s3_url": s3_final_url or existing_s3_url,
                             })
@@ -725,7 +980,8 @@ def main():
                         "r2_url": s3_final_url or existing_s3_url or "",
                         "pixeldrain_url": target_a_id or "",
                         "gofile_url": target_b_url or "",
-                        "vikingfile_url": target_c_url or ""
+                        "vikingfile_url": target_c_url or "",
+                        "transferit_url": target_d_url or ""
                     }
                     try:
                         ds_r = requests.post(ds_url, json=ds_payload, timeout=10)
@@ -760,6 +1016,11 @@ def main():
                         "relay_b_id": target_b_id,
                         "relay_b_url": target_b_url,
                         "relay_c_url": target_c_url,
+                        "relay_d_id": target_d_id,
+                        "relay_d_url": target_d_url,
+                        "transferit_handle": target_d_id,
+                        "transferit_node_id": target_d_node,
+                        "transferit_url": target_d_url,
                         "s3_key": s3_final_key,
                         "s3_url": s3_final_url or existing_s3_url,
                         "telegram_msg_id": tg_final_msg_id,
@@ -778,6 +1039,11 @@ def main():
             "relay_b_id": target_b_id,
             "relay_b_url": target_b_url,
             "relay_c_url": target_c_url,
+            "relay_d_id": target_d_id,
+            "relay_d_url": target_d_url,
+            "transferit_handle": target_d_id,
+            "transferit_node_id": target_d_node,
+            "transferit_url": target_d_url,
             "s3_key": s3_final_key,
             "s3_url": s3_final_url or existing_s3_url,
             "telegram_msg_id": tg_final_msg_id,
