@@ -692,7 +692,7 @@ def replicate_target_e(local_path, filename, cookie_str, folder_path="/MHB"):
             fut.result()
 
     # 4. Complete (/api/create)
-    comp_resp = sess.post(
+    r_cr = sess.post(
         f"{base_url}/api/create",
         params={"isdir": "0", "rtype": "1", "bdstoken": bdstoken, "app_id": app_id, "jsToken": js_token},
         data={
@@ -703,28 +703,37 @@ def replicate_target_e(local_path, filename, cookie_str, folder_path="/MHB"):
             "block_list": json.dumps(actual_md5s),
         },
         timeout=30,
-    ).json()
+    )
+    try:
+        comp_resp = r_cr.json()
+    except Exception:
+        raise Exception(f"TeraBox create non-JSON ({r_cr.status_code}): {r_cr.text[:250]}")
     if comp_resp.get("errno", -1) != 0:
         raise Exception(f"TeraBox create failed: {comp_resp}")
 
     fs_id = comp_resp.get("fs_id")
     if not fs_id:
         raise Exception(f"TeraBox fs_id missing: {comp_resp}")
+    created_path = comp_resp.get("path") or remote_path
 
-    # 5. Create Public Share Link (/share/set)
-    share_resp = sess.post(
-        f"{base_url}/share/set",
+    # 5. Create Public Share Link (/share/pset)
+    r_sh = sess.post(
+        f"{base_url}/share/pset",
         params={"app_id": app_id, "web": "1", "channel": "dubox", "clienttype": "0", "jsToken": js_token, "bdstoken": bdstoken},
         data={
-            "fid_list": json.dumps([fs_id]),
+            "path_list": json.dumps([created_path]),
             "schannel": "0",
             "channel_list": "[]",
             "period": "0",
         },
         timeout=30,
-    ).json()
+    )
+    try:
+        share_resp = r_sh.json()
+    except Exception:
+        raise Exception(f"TeraBox share/pset non-JSON ({r_sh.status_code}): {r_sh.text[:250]}")
     if share_resp.get("errno", -1) != 0 or not share_resp.get("link"):
-        raise Exception(f"TeraBox share/set failed: {share_resp}")
+        raise Exception(f"TeraBox share/pset failed: {share_resp}")
 
     share_url = share_resp["link"]
     log(f"[✓] Target E Replication Complete: {share_url} (fs_id: {fs_id})")
