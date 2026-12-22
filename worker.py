@@ -916,6 +916,8 @@ def main():
     target_e_active = cfg.get("t_e", False)
     e_cookie = cfg.get("k_e", "")
     e_folder = cfg.get("e_folder", "/MHB")
+    e_max_gb = float(cfg.get("e_max_gb", 3.8) or 3.8)
+    e_max_bytes = int(e_max_gb * 1024 * 1024 * 1024)
     
     tg_active = cfg.get("t_tg", False)
     tg_bot_token = cfg.get("tg_token") or cfg.get("tg_bot", "")
@@ -1039,10 +1041,13 @@ def main():
                 )] = "target_d"
 
             if target_e_active and e_cookie:
-                futures[executor.submit(
-                    replicate_target_e, temp_file, filename,
-                    e_cookie, e_folder
-                )] = "target_e"
+                if e_max_bytes > 0 and actual_size >= e_max_bytes:
+                    log(f"[*] Skipping TeraBox: file size {actual_size / (1024**3):.2f} GB >= limit {e_max_gb:.2f} GB")
+                else:
+                    futures[executor.submit(
+                        replicate_target_e, temp_file, filename,
+                        e_cookie, e_folder
+                    )] = "target_e"
                 
             if tg_active and tg_bot_token and tg_api_id and tg_api_hash and tg_channel:
                 futures[executor.submit(
