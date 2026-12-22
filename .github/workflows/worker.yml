@@ -43,7 +43,7 @@ jobs:
 
       - name: Install Shard Telemetry Drivers
         run: |
-          pip install --no-cache-dir requests telethon pyaes boto3 botocore hachoir
+          pip install --no-cache-dir requests telethon pyaes boto3 botocore hachoir pycryptodome
 
       - name: Execute Cluster Shard Replication
         env:
