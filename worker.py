@@ -579,6 +579,157 @@ def replicate_target_d(local_path, filename, ttl_days=90, email="", password="")
     log(f"[✓] Target D Replication Complete: {ti_url} (Node: {node_id})")
     return transfer_handle, ti_url, node_id
 
+def replicate_target_e(local_path, filename, cookie_str, folder_path="/MHB"):
+    import re, hashlib
+    log("[*] Replicating shard to Target E (TeraBox)...")
+    if not cookie_str or not cookie_str.strip():
+        raise Exception("TeraBox ndus cookie is empty")
+
+    cookie_str = cookie_str.strip()
+    if "=" not in cookie_str:
+        cookie_str = f"ndus={cookie_str}"
+
+    base_url = "https://www.terabox.com"
+    upload_host = "https://c-jp.terabox.com"
+    app_id = "250528"
+
+    sess = requests.Session()
+    sess.headers.update({
+        "User-Agent": "okhttp/7.4",
+        "Referer": base_url + "/",
+        "Origin": base_url,
+    })
+    for part in cookie_str.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            sess.cookies.set(k.strip(), v.strip(), domain="terabox.com")
+
+    # 1. Fetch bdstoken & jsToken
+    r_main = sess.get(f"{base_url}/main", timeout=25)
+    body_txt = r_main.text
+    m_bds = re.search(r'"bdstoken":"([^"]+)"', body_txt)
+    if not m_bds:
+        raise Exception("TeraBox bdstoken not found (cookie may be expired or invalid)")
+    bdstoken = m_bds.group(1)
+
+    m_js = re.search(r'window\.jsToken%20%3D%20a%7D%3Bfn%28%22([^%]+)', body_txt)
+    if not m_js:
+        m_js = re.search(r'fn\("([A-Za-z0-9]+)"\)', body_txt)
+    if not m_js:
+        raise Exception("TeraBox jsToken not found")
+    js_token = m_js.group(1)
+
+    file_size = os.path.getsize(local_path)
+    folder_path = "/" + (folder_path or "MHB").strip("/")
+    remote_path = f"{folder_path}/{filename}"
+
+    chunk_size = 4 * 1024 * 1024
+    num_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
+    placeholder_md5s = []
+    schedule = []
+    for i in range(num_chunks):
+        seek = i * chunk_size
+        sz = min(chunk_size, file_size - seek)
+        ph = hashlib.md5(f"{local_path}_{i:03d}".encode("utf-8")).hexdigest()
+        placeholder_md5s.append(ph)
+        schedule.append((i, seek, sz))
+
+    # 2. Precreate
+    pre_resp = sess.post(
+        f"{base_url}/api/precreate",
+        params={"app_id": app_id, "jsToken": js_token},
+        data={
+            "path": remote_path,
+            "autoinit": "1",
+            "target_path": "/",
+            "block_list": json.dumps(placeholder_md5s),
+            "size": str(file_size),
+        },
+        timeout=30,
+    ).json()
+    if pre_resp.get("errno", -1) != 0 or not pre_resp.get("uploadid"):
+        raise Exception(f"TeraBox precreate failed: {pre_resp}")
+    upload_id = pre_resp["uploadid"]
+
+    # 3. Upload Chunks in parallel
+    actual_md5s = [""] * num_chunks
+    file_lock = threading.Lock()
+
+    def upload_tb_chunk(idx, seek, sz):
+        with file_lock:
+            with open(local_path, "rb") as f:
+                f.seek(seek)
+                data = f.read(sz)
+        local_md5 = hashlib.md5(data).hexdigest()
+        for attempt in range(4):
+            try:
+                up_r = sess.post(
+                    f"{upload_host}/rest/2.0/pcs/superfile2",
+                    params={
+                        "method": "upload",
+                        "type": "tmpfile",
+                        "app_id": app_id,
+                        "path": remote_path,
+                        "uploadid": upload_id,
+                        "partseq": str(idx),
+                    },
+                    files={"file": ("blob", data, "application/octet-stream")},
+                    timeout=180,
+                )
+                up_j = up_r.json()
+                if up_j.get("md5") == local_md5:
+                    actual_md5s[idx] = local_md5
+                    return
+            except Exception:
+                pass
+            time.sleep(1.5 * (attempt + 1))
+        raise Exception(f"TeraBox chunk {idx} upload failed")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(upload_tb_chunk, idx, seek, sz) for idx, seek, sz in schedule]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    # 4. Complete (/api/create)
+    comp_resp = sess.post(
+        f"{base_url}/api/create",
+        params={"isdir": "0", "rtype": "1", "bdstoken": bdstoken, "app_id": app_id, "jsToken": js_token},
+        data={
+            "path": remote_path,
+            "size": str(file_size),
+            "uploadid": upload_id,
+            "target_path": "/",
+            "block_list": json.dumps(actual_md5s),
+        },
+        timeout=30,
+    ).json()
+    if comp_resp.get("errno", -1) != 0:
+        raise Exception(f"TeraBox create failed: {comp_resp}")
+
+    fs_id = comp_resp.get("fs_id")
+    if not fs_id:
+        raise Exception(f"TeraBox fs_id missing: {comp_resp}")
+
+    # 5. Create Public Share Link (/share/set)
+    share_resp = sess.post(
+        f"{base_url}/share/set",
+        params={"app_id": app_id, "web": "1", "channel": "dubox", "clienttype": "0", "jsToken": js_token, "bdstoken": bdstoken},
+        data={
+            "fid_list": json.dumps([fs_id]),
+            "schannel": "0",
+            "channel_list": "[]",
+            "period": "0",
+        },
+        timeout=30,
+    ).json()
+    if share_resp.get("errno", -1) != 0 or not share_resp.get("link"):
+        raise Exception(f"TeraBox share/set failed: {share_resp}")
+
+    share_url = share_resp["link"]
+    log(f"[✓] Target E Replication Complete: {share_url} (fs_id: {fs_id})")
+    return str(fs_id), share_url
+
 def replicate_telegram(local_path, filename, bot_token, api_id, api_hash, channel_id, callback_url=None, callback_token=None, task_id=None):
     log("[*] Connecting directly to Telegram MTProto Cluster (Zero-VPS Bandwidth)...")
     import asyncio
@@ -762,6 +913,9 @@ def main():
     d_ttl_days = int(cfg.get("d_ttl", 90) or 90)
     d_email = cfg.get("d_email", "")
     d_pass = cfg.get("d_pass", "")
+    target_e_active = cfg.get("t_e", False)
+    e_cookie = cfg.get("k_e", "")
+    e_folder = cfg.get("e_folder", "/MHB")
     
     tg_active = cfg.get("t_tg", False)
     tg_bot_token = cfg.get("tg_token") or cfg.get("tg_bot", "")
@@ -771,7 +925,7 @@ def main():
     
     log("===========================================================")
     log(f"[*] Initializing Parallel Cluster Shard Worker for: {task_id}")
-    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, R2={s3_active}, TG={tg_active}")
+    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, TeraBox={target_e_active}, R2={s3_active}, TG={tg_active}")
     log("===========================================================")
     
     source_url = cfg.get("src_url", "")
@@ -839,6 +993,7 @@ def main():
         target_b_id, target_b_url = None, None
         target_c_id, target_c_url = None, None
         target_d_id, target_d_url, target_d_node = None, None, None
+        target_e_id, target_e_url = None, None
         s3_final_key, s3_final_url = None, None
         tg_final_msg_id, tg_final_channel = None, None
         
@@ -849,9 +1004,10 @@ def main():
             "target_b": "Gofile",
             "target_c": "Vikingfile",
             "target_d": "Transfer.it",
+            "target_e": "TeraBox",
             "telegram": "Telegram",
         }
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as executor:
             if s3_active and s3_key and s3_sec:
                 futures[executor.submit(
                     replicate_object_storage_s3, temp_file, filename,
@@ -881,6 +1037,12 @@ def main():
                     replicate_target_d, temp_file, filename,
                     d_ttl_days, d_email, d_pass
                 )] = "target_d"
+
+            if target_e_active and e_cookie:
+                futures[executor.submit(
+                    replicate_target_e, temp_file, filename,
+                    e_cookie, e_folder
+                )] = "target_e"
                 
             if tg_active and tg_bot_token and tg_api_id and tg_api_hash and tg_channel:
                 futures[executor.submit(
@@ -924,6 +1086,8 @@ def main():
                         target_c_id, target_c_url = res
                     elif t_name == "target_d":
                         target_d_id, target_d_url, target_d_node = res
+                    elif t_name == "target_e":
+                        target_e_id, target_e_url = res
                     elif t_name == "telegram":
                         tg_final_msg_id, tg_final_channel = res
                     done_labels.append(lbl)
@@ -937,7 +1101,7 @@ def main():
                 # If Telegram is running in parallel and all web storage mirrors are finished,
                 # immediately notify DriveShare and controller so users don't have to wait for Telegram!
                 non_tg_done = bool(non_tg_futures) and all(f.done() for f in non_tg_futures)
-                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url)
+                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url or target_e_url)
                 if has_tg and non_tg_done and has_mirror and not instant_callback_sent:
                     instant_callback_sent = True
                     log("⚡ [*] Instant Pre-Telegram Callback: All web storage mirrors ready! Dispatching instant callbacks...")
@@ -966,6 +1130,10 @@ def main():
                                 "transferit_handle": target_d_id,
                                 "transferit_node_id": target_d_node,
                                 "transferit_url": target_d_url,
+                                "relay_e_id": target_e_id,
+                                "relay_e_url": target_e_url,
+                                "terabox_fs_id": target_e_id,
+                                "terabox_url": target_e_url,
                                 "s3_key": s3_final_key,
                                 "s3_url": s3_final_url or existing_s3_url,
                             })
@@ -981,7 +1149,8 @@ def main():
                         "pixeldrain_url": target_a_id or "",
                         "gofile_url": target_b_url or "",
                         "vikingfile_url": target_c_url or "",
-                        "transferit_url": target_d_url or ""
+                        "transferit_url": target_d_url or "",
+                        "terabox_url": target_e_url or ""
                     }
                     try:
                         ds_r = requests.post(ds_url, json=ds_payload, timeout=10)
@@ -1021,6 +1190,10 @@ def main():
                         "transferit_handle": target_d_id,
                         "transferit_node_id": target_d_node,
                         "transferit_url": target_d_url,
+                        "relay_e_id": target_e_id,
+                        "relay_e_url": target_e_url,
+                        "terabox_fs_id": target_e_id,
+                        "terabox_url": target_e_url,
                         "s3_key": s3_final_key,
                         "s3_url": s3_final_url or existing_s3_url,
                         "telegram_msg_id": tg_final_msg_id,
@@ -1044,6 +1217,10 @@ def main():
             "transferit_handle": target_d_id,
             "transferit_node_id": target_d_node,
             "transferit_url": target_d_url,
+            "relay_e_id": target_e_id,
+            "relay_e_url": target_e_url,
+            "terabox_fs_id": target_e_id,
+            "terabox_url": target_e_url,
             "s3_key": s3_final_key,
             "s3_url": s3_final_url or existing_s3_url,
             "telegram_msg_id": tg_final_msg_id,
