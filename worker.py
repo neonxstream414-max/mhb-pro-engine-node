@@ -925,6 +925,7 @@ def main():
     target_e_active = cfg.get("t_e", False)
     e_cookie = cfg.get("k_e", "")
     e_folder = cfg.get("e_folder", "/MHB")
+    e_acc_id = int(cfg.get("e_acc_id", 0) or 0)
     e_max_gb = float(cfg.get("e_max_gb", 3.8) or 3.8)
     e_max_bytes = int(e_max_gb * 1024 * 1024 * 1024)
     
@@ -1148,6 +1149,7 @@ def main():
                                 "relay_e_url": target_e_url,
                                 "terabox_fs_id": target_e_id,
                                 "terabox_url": target_e_url,
+                                "terabox_account_id": e_acc_id if target_e_url else 0,
                                 "s3_key": s3_final_key,
                                 "s3_url": s3_final_url or existing_s3_url,
                             })
@@ -1208,6 +1210,7 @@ def main():
                         "relay_e_url": target_e_url,
                         "terabox_fs_id": target_e_id,
                         "terabox_url": target_e_url,
+                        "terabox_account_id": e_acc_id if target_e_url else 0,
                         "s3_key": s3_final_key,
                         "s3_url": s3_final_url or existing_s3_url,
                         "telegram_msg_id": tg_final_msg_id,
@@ -1235,6 +1238,7 @@ def main():
             "relay_e_url": target_e_url,
             "terabox_fs_id": target_e_id,
             "terabox_url": target_e_url,
+            "terabox_account_id": e_acc_id if target_e_url else 0,
             "s3_key": s3_final_key,
             "s3_url": s3_final_url or existing_s3_url,
             "telegram_msg_id": tg_final_msg_id,
